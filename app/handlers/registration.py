@@ -43,6 +43,7 @@ from app.keyboards.registration import (
 from app.schemas.registration import EmailStep, NicknameStep, RegistrationCreate
 from app.services import ServiceContainer
 from app.services.application import ActiveApplicationExistsError, QueueFullError
+from app.services.availability import notify_availability_intake
 from app.states.admin import EditStates
 from app.states.registration import RegistrationStates
 from app.utils.html import safe
@@ -254,14 +255,38 @@ async def _landing_message(
     return t("welcome", lang), True
 
 
+def _availability_token(raw: str | None) -> str | None:
+    """Deep-link payload from ``/start <token>``.
+
+    Telegram allows only ``[A-Za-z0-9_-]`` in a start parameter, which is
+    exactly the base64url alphabet the site issues. Anything else is ignored
+    rather than forwarded, so a hand-crafted link cannot push junk at the site.
+    """
+    token = (raw or "").strip()
+    if not token or len(token) > 128:
+        return None
+    if not all(ch.isalnum() or ch in "-_" for ch in token):
+        return None
+    return token
+
+
 @router.message(CommandStart())
 async def cmd_start(
     message: Message,
     state: FSMContext,
     services: ServiceContainer,
+    command: CommandObject | None = None,
     lang: str = "ru",
 ) -> None:
     await state.clear()
+
+    # Availability First: the site sends people here with a one-time token so
+    # their already-chosen Battle times survive the questionnaire. Stashed in
+    # FSM data right after the clear and carried to submit.
+    token = _availability_token(command.args if command else None)
+    if token:
+        await state.update_data(availability_token=token)
+
     text, _ = await _landing_message(services, message.from_user.id, lang)
 
     # First contact: greet in the region-detected language, and offer an explicit
@@ -279,7 +304,12 @@ async def _open_registration(answer, telegram_id: int, state: FSMContext, servic
     'Start registration' button: reset any half-finished flow, enforce the
     anti-spam gates, then open the CAPTCHA. ``answer`` is the send-a-message
     coroutine of whichever event triggered us (message or callback message)."""
+    # The Availability First token arrived with /start, before this funnel
+    # opened; the clear below would drop it, so carry it across.
+    carried = (await state.get_data()).get("availability_token")
     await state.clear()
+    if carried:
+        await state.update_data(availability_token=carried)
     if await services.applications.has_active_application(telegram_id):
         await answer(t("active_application_exists", lang))
         return
@@ -1172,11 +1202,23 @@ async def confirm_submit(
         await callback.message.answer(t("reg_enter_other_nick", lang))
         return
 
+    availability_token = data.get("availability_token")
     await state.clear()
     # Admins are NOT pushed a message per application (that would burn Telegram's
     # rate limits under a flood). They pull the queue on demand via /review.
     await callback.message.edit_text(t("reg_submitted", lang, id=application.id))
     await callback.message.answer(t("reg_done", lang), reply_markup=ReplyKeyboardRemove())
+
+    # Availability First: this person picked Battle times on the site before
+    # registering here. Tell the site which player_code the token belongs to so
+    # the saved choice becomes real applications and they never have to go back
+    # and pick the same times again.
+    #
+    # Deliberately after the confirmation messages and fully non-fatal: the
+    # application is already committed, and a site outage must not turn a
+    # successful sign-up into an error the applicant sees.
+    if availability_token:
+        await notify_availability_intake(availability_token, application.player_code)
 
     # application_id only - Telegram ids are PII and don't belong in INFO logs.
     logger.info(

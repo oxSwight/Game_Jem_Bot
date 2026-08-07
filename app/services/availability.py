@@ -1,0 +1,133 @@
+"""Availability First handoff back to the 3D Guild site.
+
+A guest can pick convenient Battle start times on the site before having a
+profile here. The site stores that choice, sends the person to us with a
+ONE-TIME token in the ``/start`` deep link, and waits for us to say "this token
+belongs to player_code N" once the questionnaire is submitted. Only then can it
+turn the saved choice into real applications, so the person never has to return
+to the site and pick the same times again.
+
+Design notes:
+
+* The token is opaque to us. We never parse it, never store it beyond the
+  sign-up funnel, and never log its value.
+* We send ``player_code``, never a site profile id: the canonical person is
+  resolved on the site, from data it already owns.
+* ``urllib`` in a worker thread rather than a new HTTP dependency: this is one
+  short POST per completed registration, and requirements.txt is deliberately a
+  pinned list of direct dependencies.
+* Failure NEVER breaks registration. The applicant has already been accepted
+  into the queue by the time we get here; a site outage must not undo that.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from urllib.parse import urljoin, urlsplit
+
+from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+INTAKE_PATH = "/api/availability/bot-intake"
+
+
+@dataclass(frozen=True)
+class HandoffResult:
+    """Outcome of one callback attempt. ``ok`` means the site accepted the token."""
+
+    ok: bool
+    status: int | None
+    detail: str
+
+
+def _site_endpoint(base_url: str) -> str | None:
+    """Absolute intake URL, or None when the configured base is unusable."""
+    parts = urlsplit(base_url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    return urljoin(base_url if base_url.endswith("/") else base_url + "/", INTAKE_PATH.lstrip("/"))
+
+
+def handoff_enabled() -> bool:
+    settings = get_settings()
+    return bool(
+        settings.availability_site_url
+        and settings.availability_intake_secret
+        and _site_endpoint(settings.availability_site_url)
+    )
+
+
+def _post(url: str, secret: str, payload: dict[str, str], timeout: float) -> HandoffResult:
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "content-type": "application/json",
+            "x-bot-intake-secret": secret,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            # 200 = converted immediately, 202 = accepted and waiting for the
+            # site's participant sync. Both mean the token was consumed.
+            return HandoffResult(True, response.status, "accepted")
+    except urllib.error.HTTPError as exc:
+        # 410 = token already used or expired, 403 = wrong secret, 503 = the
+        # site has no intake secret configured. None of these are retried here:
+        # the token is single-use and a retry loop would not help.
+        return HandoffResult(False, exc.code, f"http_{exc.code}")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return HandoffResult(False, None, f"unreachable: {exc.__class__.__name__}")
+
+
+async def notify_availability_intake(token: str, player_code: object) -> HandoffResult:
+    """Tell the site that ``token`` now belongs to ``player_code``.
+
+    Never raises: the caller has already committed the application.
+    """
+    settings = get_settings()
+    base_url = settings.availability_site_url
+    secret = settings.availability_intake_secret
+
+    if not token or not base_url or not secret:
+        return HandoffResult(False, None, "disabled")
+
+    endpoint = _site_endpoint(base_url)
+    if not endpoint:
+        logger.warning(
+            "availability handoff skipped: AVAILABILITY_SITE_URL is not an http(s) URL"
+        )
+        return HandoffResult(False, None, "bad_site_url")
+
+    if player_code is None:
+        return HandoffResult(False, None, "no_player_code")
+
+    payload = {"token": token, "playerCode": str(player_code)}
+
+    try:
+        result = await asyncio.to_thread(
+            _post, endpoint, secret, payload, settings.availability_timeout_seconds
+        )
+    except Exception:  # pragma: no cover - defensive, thread failure
+        logger.exception("availability handoff crashed")
+        return HandoffResult(False, None, "crashed")
+
+    # player_code is not PII; the token is never logged.
+    logger.info(
+        "availability handoff",
+        extra={"extra_fields": {
+            "ok": result.ok,
+            "status": result.status,
+            "detail": result.detail,
+            "player_code": str(player_code),
+        }},
+    )
+    return result
