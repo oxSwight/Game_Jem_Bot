@@ -45,6 +45,26 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     log_json: bool = Field(default=False, alias="LOG_JSON")
 
+    # Availability First handoff (3D Guild site).
+    #
+    # A guest can pick convenient Battle start times on the site BEFORE having a
+    # profile. The site keeps that choice, hands the person over with a one-time
+    # token in the /start deep link, and expects a callback once the
+    # questionnaire is done - so nobody has to go back and pick the same times
+    # again.
+    #
+    # Both values are optional: with either one missing the handoff is simply
+    # disabled and registration behaves exactly as before.
+    availability_site_url: str | None = Field(
+        default=None, alias="AVAILABILITY_SITE_URL"
+    )
+    availability_intake_secret: str | None = Field(
+        default=None, alias="AVAILABILITY_BOT_INTAKE_SECRET"
+    )
+    availability_timeout_seconds: float = Field(
+        default=5.0, alias="AVAILABILITY_TIMEOUT_SECONDS"
+    )
+
     @field_validator("admin_ids", mode="before")
     @classmethod
     def parse_admin_ids(cls, value: object) -> list[int]:
