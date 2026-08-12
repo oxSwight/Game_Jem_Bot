@@ -27,14 +27,32 @@ import json
 import logging
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from urllib.parse import urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
 INTAKE_PATH = "/api/availability/bot-intake"
+BATTLES_PATH = "/battles"
+DEFAULT_BATTLES_URL = "https://3d-guild.com/battles"
+
+
+@dataclass(frozen=True)
+class SessionChoice:
+    """One Battle Session the person picked on the site.
+
+    ``starts_at`` is the ISO instant the site sent; ``timezone`` is the
+    Session's IANA zone. Both are echoed back to the person in the private
+    confirmation, so they see WHICH dates were fixed.
+    """
+
+    starts_at: str
+    timezone: str | None = None
+    title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -44,6 +62,9 @@ class HandoffResult:
     ok: bool
     status: int | None
     detail: str
+    # The Sessions the site fixed for this person. Decoration only: an older
+    # site that does not send them still yields a perfectly valid result.
+    sessions: tuple[SessionChoice, ...] = field(default=())
 
 
 def _site_endpoint(base_url: str) -> str | None:
@@ -63,6 +84,40 @@ def handoff_enabled() -> bool:
     )
 
 
+def _parse_sessions(raw: bytes) -> tuple[SessionChoice, ...]:
+    """The ``sessions`` list from a successful intake response.
+
+    Purely defensive: the claim already succeeded by the time this runs, so a
+    missing, truncated or oddly-shaped body degrades to "no list" rather than
+    an error.
+    """
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return ()
+    entries = payload.get("sessions") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return ()
+
+    sessions: list[SessionChoice] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        starts_at = entry.get("startsAt")
+        if not isinstance(starts_at, str) or not starts_at:
+            continue
+        timezone = entry.get("timezone")
+        title = entry.get("title")
+        sessions.append(
+            SessionChoice(
+                starts_at=starts_at,
+                timezone=timezone if isinstance(timezone, str) else None,
+                title=title if isinstance(title, str) and title.strip() else None,
+            )
+        )
+    return tuple(sessions)
+
+
 def _post(url: str, secret: str, payload: dict[str, str], timeout: float) -> HandoffResult:
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
@@ -78,7 +133,9 @@ def _post(url: str, secret: str, payload: dict[str, str], timeout: float) -> Han
         with urllib.request.urlopen(request, timeout=timeout) as response:
             # 200 = converted immediately, 202 = accepted and waiting for the
             # site's participant sync. Both mean the token was consumed.
-            return HandoffResult(True, response.status, "accepted")
+            return HandoffResult(
+                True, response.status, "accepted", _parse_sessions(response.read())
+            )
     except urllib.error.HTTPError as exc:
         # 410 = token already used or expired, 403 = wrong secret, 503 = the
         # site has no intake secret configured. None of these are retried here:
@@ -86,6 +143,44 @@ def _post(url: str, secret: str, payload: dict[str, str], timeout: float) -> Han
         return HandoffResult(False, exc.code, f"http_{exc.code}")
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return HandoffResult(False, None, f"unreachable: {exc.__class__.__name__}")
+
+
+def battles_url() -> str:
+    """Public /battles page of the configured site, for the confirmation link."""
+    base_url = get_settings().availability_site_url
+    if base_url and _site_endpoint(base_url):
+        return urljoin(
+            base_url if base_url.endswith("/") else base_url + "/",
+            BATTLES_PATH.lstrip("/"),
+        )
+    return DEFAULT_BATTLES_URL
+
+
+def format_session_lines(sessions: tuple[SessionChoice, ...]) -> str:
+    """Bullet list of fixed dates, in each Session's own timezone.
+
+    An unparseable instant falls back to the raw string: showing something
+    honest beats hiding the date the site did fix.
+    """
+    lines: list[str] = []
+    for session in sessions:
+        text = session.starts_at
+        try:
+            instant = datetime.fromisoformat(session.starts_at.replace("Z", "+00:00"))
+            zone = session.timezone
+            if zone:
+                try:
+                    instant = instant.astimezone(ZoneInfo(zone))
+                except (KeyError, ValueError):
+                    zone = None
+            stamp = instant.strftime("%d.%m.%Y %H:%M")
+            text = f"{stamp} ({zone})" if zone else stamp
+        except ValueError:
+            pass
+        if session.title:
+            text = f"{text} — {session.title}"
+        lines.append(f"• {text}")
+    return "\n".join(lines)
 
 
 async def notify_availability_intake(token: str, player_code: object) -> HandoffResult:

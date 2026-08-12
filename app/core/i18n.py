@@ -66,17 +66,27 @@ _MESSAGES: dict[str, dict[str, str]] = {
     # has a profile here, so there is no second questionnaire to walk.
     "availability_time_accepted": {
         "ru": (
-            "Выбранное на сайте время принято ✅\n\n"
+            "Всё принято — выбранные даты зафиксированы ✅\n\n"
+            "{dates_block}"
             "Анкету заново проходить не нужно — вы уже зарегистрированы.\n"
             "Организатор свяжется с вами, когда состав будет сформирован.\n\n"
+            "Следить за баттлами: {link}\n"
             "Ваш статус: /status"
         ),
         "en": (
-            "The times you picked on the site are accepted ✅\n\n"
+            "All set — your chosen dates are fixed ✅\n\n"
+            "{dates_block}"
             "No need to fill in the questionnaire again — you are already registered.\n"
             "The organiser will contact you once the line-up is formed.\n\n"
+            "Follow the battles: {link}\n"
             "Your status: /status"
         ),
+    },
+    # The block above the link when the site told us WHICH dates were fixed;
+    # handlers substitute it into {dates_block} (empty when the list is absent).
+    "availability_dates_list": {
+        "ru": "Выбранные даты:\n{dates}\n\n",
+        "en": "Chosen dates:\n{dates}\n\n",
     },
     "availability_time_failed": {
         "ru": (
@@ -510,9 +520,17 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "en": "Registration complete.",
     },
     "avail_intake_confirmed": {
-        "ru": "Заявка принята. Жди приглашения.",
+        "ru": (
+            "Всё принято — выбранные даты зафиксированы ✅\n\n"
+            "{dates_block}"
+            "Ждите приглашения от организатора.\n"
+            "Следить за баттлами: {link}"
+        ),
         "en": (
-            "Your application has been received. Please wait for an invitation."
+            "All set — your chosen dates are fixed ✅\n\n"
+            "{dates_block}"
+            "Wait for the organiser's invitation.\n"
+            "Follow the battles: {link}"
         ),
     },
     "avail_intake_expired": {
