@@ -481,6 +481,18 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "ru": "Регистрация завершена.",
         "en": "Registration complete.",
     },
+    "avail_intake_confirmed": {
+        "ru": "Заявка принята. Жди приглашения.",
+        "en": (
+            "Your application has been received. Please wait for an invitation."
+        ),
+    },
+    "avail_intake_expired": {
+        "ru": "Ссылка устарела. Выбери время заново.",
+        "en": (
+            "The link has expired. Please choose your availability again."
+        ),
+    },
     "reg_active_exists_alert": {
         "ru": "У вас уже есть активная заявка.",
         "en": "You already have an active application.",
