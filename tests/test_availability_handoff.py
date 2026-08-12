@@ -165,3 +165,124 @@ async def test_used_or_expired_token_is_reported_not_retried(monkeypatch):
     assert result.ok is False
     assert result.status == 410
     assert len(calls) == 1  # single-use token: no retry loop
+
+
+# --- user-facing confirmation in confirm_submit ------------------------------
+#
+# notify_availability_intake() itself only logs its outcome - nothing above
+# told the applicant anything, silently or otherwise. These cover the message
+# confirm_submit now shows based on the HandoffResult it gets back.
+
+
+def _seeded_state(user_id: int = 111):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    return FSMContext(
+        storage=MemoryStorage(),
+        key=StorageKey(bot_id=1, chat_id=user_id, user_id=user_id),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 202])
+async def test_confirm_submit_shows_confirmation_on_accepted_handoff(
+    services, session, monkeypatch, status
+):
+    from app.handlers import registration as reg_h
+    from tests.test_handlers_fsm import FakeCallback, _seed_confirm_state
+
+    async def fake_notify(token, player_code):
+        assert token == "tok-abc"
+        return availability.HandoffResult(True, status, "accepted")
+
+    monkeypatch.setattr(reg_h, "notify_availability_intake", fake_notify)
+
+    state = _seeded_state(111)
+    await _seed_confirm_state(state, nickname="Alex", email="alex@x.com")
+    await state.update_data(availability_token="tok-abc")
+    cb = FakeCallback("confirm:submit", user_id=111)
+    await reg_h.confirm_submit(cb, state, services)
+
+    assert cb.message.answers.count("Заявка принята. Жди приглашения.") == 1
+
+
+@pytest.mark.asyncio
+async def test_confirm_submit_shows_expired_notice_on_410(services, session, monkeypatch):
+    from app.handlers import registration as reg_h
+    from tests.test_handlers_fsm import FakeCallback, _seed_confirm_state
+
+    async def fake_notify(token, player_code):
+        return availability.HandoffResult(False, 410, "http_410")
+
+    monkeypatch.setattr(reg_h, "notify_availability_intake", fake_notify)
+
+    state = _seeded_state(111)
+    await _seed_confirm_state(state, nickname="Alex", email="alex@x.com")
+    await state.update_data(availability_token="tok-abc")
+    cb = FakeCallback("confirm:submit", user_id=111)
+    await reg_h.confirm_submit(cb, state, services)
+
+    assert cb.message.answers.count("Ссылка устарела. Выбери время заново.") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        (None, "disabled"),
+        (None, "unreachable: TimeoutError"),
+        (None, "unreachable: URLError"),
+        (401, "http_401"),
+        (403, "http_403"),
+        (500, "http_500"),
+        (503, "http_503"),
+    ],
+)
+async def test_confirm_submit_stays_silent_on_other_failures(
+    services, session, monkeypatch, status, detail
+):
+    """A wrong secret, a down site, or the feature being off are ops problems,
+    not this applicant's - notify_availability_intake already logs them."""
+    from app.handlers import registration as reg_h
+    from tests.test_handlers_fsm import FakeCallback, _seed_confirm_state
+
+    async def fake_notify(token, player_code):
+        return availability.HandoffResult(False, status, detail)
+
+    monkeypatch.setattr(reg_h, "notify_availability_intake", fake_notify)
+
+    state = _seeded_state(111)
+    await _seed_confirm_state(state, nickname="Alex", email="alex@x.com")
+    await state.update_data(availability_token="tok-abc")
+    cb = FakeCallback("confirm:submit", user_id=111)
+    await reg_h.confirm_submit(cb, state, services)
+
+    assert "Заявка принята. Жди приглашения." not in cb.message.answers
+    assert "Ссылка устарела. Выбери время заново." not in cb.message.answers
+
+
+@pytest.mark.asyncio
+async def test_confirm_submit_without_token_never_calls_intake(services, session, monkeypatch):
+    """The overwhelming majority of registrations (plain /register, Path 1
+    direct sign-up) never carried a token - notify must not even be called."""
+    from app.handlers import registration as reg_h
+    from tests.test_handlers_fsm import FakeCallback, _seed_confirm_state
+
+    called = False
+
+    async def fake_notify(token, player_code):
+        nonlocal called
+        called = True
+        return availability.HandoffResult(True, 200, "accepted")
+
+    monkeypatch.setattr(reg_h, "notify_availability_intake", fake_notify)
+
+    state = _seeded_state(111)
+    await _seed_confirm_state(state, nickname="Alex", email="alex@x.com")
+    cb = FakeCallback("confirm:submit", user_id=111)
+    await reg_h.confirm_submit(cb, state, services)
+
+    assert called is False
+    assert "Заявка принята. Жди приглашения." not in cb.message.answers
