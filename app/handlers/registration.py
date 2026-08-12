@@ -270,6 +270,35 @@ def _availability_token(raw: str | None) -> str | None:
     return token
 
 
+async def _deliver_availability_token(
+    answer, telegram_id: int, token: str, services: ServiceContainer, lang: str
+) -> bool:
+    """Hand an Availability First token to the site on behalf of a person who is
+    ALREADY registered here.
+
+    Without this the flow dead-ends: the site keeps saying "one step left — the
+    questionnaire in Telegram", while the bot answers "your application is
+    already registered" and offers no questionnaire to walk. The token then dies
+    in FSM data and the person loops between the two forever.
+
+    Everyone the site hands over already has a profile here more often than not:
+    the bot was the original entry point, so this is the common case, not the
+    edge one. Returns True when the token was handled and the caller must not
+    fall through to the ordinary landing text.
+    """
+    profile = await services.users.get_profile(telegram_id)
+    if not profile or not profile.player_code:
+        # No player_code yet means there is nothing the site could resolve; keep
+        # the token for the funnel instead.
+        return False
+
+    result = await notify_availability_intake(token, profile.player_code)
+    await answer(
+        t("availability_time_accepted" if result.ok else "availability_time_failed", lang)
+    )
+    return True
+
+
 @router.message(CommandStart())
 async def cmd_start(
     message: Message,
@@ -285,6 +314,10 @@ async def cmd_start(
     # FSM data right after the clear and carried to submit.
     token = _availability_token(command.args if command else None)
     if token:
+        if await _deliver_availability_token(
+            message.answer, message.from_user.id, token, services, lang
+        ):
+            return
         await state.update_data(availability_token=token)
 
     text, _ = await _landing_message(services, message.from_user.id, lang)
@@ -311,6 +344,14 @@ async def _open_registration(answer, telegram_id: int, state: FSMContext, servic
     if carried:
         await state.update_data(availability_token=carried)
     if await services.applications.has_active_application(telegram_id):
+        # An active application and a pending site selection: finish the handoff
+        # here rather than sending them away with "you already applied", which
+        # would leave the site waiting for a token that never arrives.
+        if carried and await _deliver_availability_token(
+            answer, telegram_id, carried, services, lang
+        ):
+            await state.clear()
+            return
         await answer(t("active_application_exists", lang))
         return
 

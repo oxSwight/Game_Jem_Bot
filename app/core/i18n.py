@@ -62,6 +62,34 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "ru": "У вас уже есть активная заявка. Дождитесь проверки или обратитесь к администратору.",
         "en": "You already have an application. Wait for review or contact an admin.",
     },
+    # Availability First: the person picked Battle times on the site and already
+    # has a profile here, so there is no second questionnaire to walk.
+    "availability_time_accepted": {
+        "ru": (
+            "Выбранное на сайте время принято ✅\n\n"
+            "Анкету заново проходить не нужно — вы уже зарегистрированы.\n"
+            "Организатор свяжется с вами, когда состав будет сформирован.\n\n"
+            "Ваш статус: /status"
+        ),
+        "en": (
+            "The times you picked on the site are accepted ✅\n\n"
+            "No need to fill in the questionnaire again — you are already registered.\n"
+            "The organiser will contact you once the line-up is formed.\n\n"
+            "Your status: /status"
+        ),
+    },
+    "availability_time_failed": {
+        "ru": (
+            "Не удалось передать сайту ваш выбор времени.\n\n"
+            "Откройте на сайте кнопку «Продолжить в Telegram» ещё раз. "
+            "Если сообщение повторится — напишите администратору."
+        ),
+        "en": (
+            "We could not pass your selected times back to the site.\n\n"
+            "Open the “Continue in Telegram” button on the site once more. "
+            "If this repeats, contact an admin."
+        ),
+    },
     "welcome_back": {
         "ru": (
             "С возвращением, <b>{nickname}</b>! Мы вас помним.\n\n"
