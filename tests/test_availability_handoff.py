@@ -1,17 +1,24 @@
 """Availability First handoff to the 3D Guild site.
 
 Covers the parts that can go wrong silently: a malformed deep-link payload, a
-misconfigured site URL, and — most importantly — that a site outage never turns
-a successful registration into a failure.
+misconfigured site URL, that a site outage never turns a successful registration
+into a failure, and that an ALREADY registered person is not dead-ended (the
+failure that stranded a real applicant between /battles and this chat).
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
 
 from app.core.config import get_settings
+from app.handlers import registration as reg_h
 from app.handlers.registration import _availability_token
 from app.services import availability
+from tests.conftest import make_payload
 
 
 @pytest.fixture(autouse=True)
@@ -165,3 +172,111 @@ async def test_used_or_expired_token_is_reported_not_retried(monkeypatch):
     assert result.ok is False
     assert result.status == 410
     assert len(calls) == 1  # single-use token: no retry loop
+
+
+# --- the deep link in the hands of a person who already registered ----------
+
+
+class FakeMessage:
+    def __init__(self, user_id: int = 111):
+        self.text = "/start"
+        self.html_text = self.text
+        self.from_user = SimpleNamespace(id=user_id, username="u", language_code="ru")
+        self.chat = SimpleNamespace(id=user_id)
+        self.answers: list[str] = []
+
+    async def answer(self, text, **kw):
+        self.answers.append(text)
+
+
+def _state(user_id: int = 111) -> FSMContext:
+    return FSMContext(
+        storage=MemoryStorage(),
+        key=StorageKey(bot_id=1, chat_id=user_id, user_id=user_id),
+    )
+
+
+def _capture_handoff(monkeypatch, *, ok: bool = True) -> list[tuple]:
+    seen: list[tuple] = []
+
+    async def _fake(token, player_code):
+        seen.append((token, player_code))
+        return availability.HandoffResult(ok, 202 if ok else 500, "test")
+
+    monkeypatch.setattr(reg_h, "notify_availability_intake", _fake)
+    return seen
+
+
+async def _register(services, session, telegram_id: int):
+    read = await services.applications.submit_registration(
+        make_payload(telegram_id=telegram_id, nickname="Known", email="known@x.com")
+    )
+    await session.commit()
+    return read
+
+
+@pytest.mark.asyncio
+async def test_registered_person_completes_the_handoff_from_start(
+    monkeypatch, services, session
+):
+    # The real failure: the site says "one step left", the bot says "already
+    # registered", and the token dies in FSM. It must be delivered instead.
+    read = await _register(services, session, 111)
+    seen = _capture_handoff(monkeypatch)
+
+    message, state = FakeMessage(111), _state(111)
+    await reg_h.cmd_start(
+        message, state, services, command=SimpleNamespace(args="tok-abc")
+    )
+
+    assert seen == [("tok-abc", read.player_code)]
+    assert "принято" in message.answers[0]
+    # The dead-end status text must not be what they get back.
+    assert not any("уже зарегистрирована" in text for text in message.answers)
+
+
+@pytest.mark.asyncio
+async def test_failed_handoff_tells_the_person_to_retry(monkeypatch, services, session):
+    await _register(services, session, 111)
+    _capture_handoff(monkeypatch, ok=False)
+
+    message, state = FakeMessage(111), _state(111)
+    await reg_h.cmd_start(
+        message, state, services, command=SimpleNamespace(args="tok-abc")
+    )
+
+    assert "Не удалось" in message.answers[0]
+
+
+@pytest.mark.asyncio
+async def test_new_person_still_carries_the_token_into_the_funnel(
+    monkeypatch, services
+):
+    # Unchanged behaviour for CASE B: nothing is sent until they submit.
+    seen = _capture_handoff(monkeypatch)
+
+    message, state = FakeMessage(222), _state(222)
+    await reg_h.cmd_start(
+        message, state, services, command=SimpleNamespace(args="tok-new")
+    )
+
+    assert seen == []
+    assert (await state.get_data()).get("availability_token") == "tok-new"
+
+
+@pytest.mark.asyncio
+async def test_register_command_delivers_a_carried_token(
+    monkeypatch, services, session
+):
+    # /start stashed the token, then they tapped /register — which used to
+    # answer "you already have an application" and drop the token.
+    read = await _register(services, session, 111)
+    seen = _capture_handoff(monkeypatch)
+
+    state = _state(111)
+    await state.update_data(availability_token="tok-carried")
+    message = FakeMessage(111)
+    await reg_h.cmd_register(message, state, services)
+
+    assert seen == [("tok-carried", read.player_code)]
+    assert "принято" in message.answers[0]
