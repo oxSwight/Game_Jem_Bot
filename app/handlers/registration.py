@@ -1259,7 +1259,18 @@ async def confirm_submit(
     # application is already committed, and a site outage must not turn a
     # successful sign-up into an error the applicant sees.
     if availability_token:
-        await notify_availability_intake(availability_token, application.player_code)
+        handoff = await notify_availability_intake(
+            availability_token, application.player_code
+        )
+        # ok covers both 200 (already convertible) and 202 (awaiting the site's
+        # next participant sync) - see notify_availability_intake. Every other
+        # outcome (wrong secret, site unreachable, feature disabled) stays
+        # silent here: it's already logged, and it's not this applicant's
+        # fault - only a used/expired token (410) is something they can fix.
+        if handoff.ok:
+            await callback.message.answer(t("avail_intake_confirmed", lang))
+        elif handoff.status == 410:
+            await callback.message.answer(t("avail_intake_expired", lang))
 
     # application_id only - Telegram ids are PII and don't belong in INFO logs.
     logger.info(
