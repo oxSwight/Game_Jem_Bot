@@ -43,7 +43,12 @@ from app.keyboards.registration import (
 from app.schemas.registration import EmailStep, NicknameStep, RegistrationCreate
 from app.services import ServiceContainer
 from app.services.application import ActiveApplicationExistsError, QueueFullError
-from app.services.availability import notify_availability_intake
+from app.services.availability import (
+    HandoffResult,
+    battles_url,
+    format_session_lines,
+    notify_availability_intake,
+)
 from app.states.admin import EditStates
 from app.states.registration import RegistrationStates
 from app.utils.html import safe
@@ -270,6 +275,17 @@ def _availability_token(raw: str | None) -> str | None:
     return token
 
 
+def _dates_block(handoff: HandoffResult, lang: str) -> str:
+    """The «Выбранные даты: …» block for {dates_block}, or empty.
+
+    The site sends the fixed Sessions back in the intake response; an older
+    site (or a read hiccup there) sends none, and the confirmation then simply
+    goes out without the list.
+    """
+    lines = format_session_lines(handoff.sessions)
+    return t("availability_dates_list", lang, dates=lines) if lines else ""
+
+
 async def _deliver_availability_token(
     answer, telegram_id: int, token: str, services: ServiceContainer, lang: str
 ) -> bool:
@@ -293,9 +309,17 @@ async def _deliver_availability_token(
         return False
 
     result = await notify_availability_intake(token, profile.player_code)
-    await answer(
-        t("availability_time_accepted" if result.ok else "availability_time_failed", lang)
-    )
+    if result.ok:
+        await answer(
+            t(
+                "availability_time_accepted",
+                lang,
+                dates_block=_dates_block(result, lang),
+                link=battles_url(),
+            )
+        )
+    else:
+        await answer(t("availability_time_failed", lang))
     return True
 
 
@@ -1268,7 +1292,14 @@ async def confirm_submit(
         # silent here: it's already logged, and it's not this applicant's
         # fault - only a used/expired token (410) is something they can fix.
         if handoff.ok:
-            await callback.message.answer(t("avail_intake_confirmed", lang))
+            await callback.message.answer(
+                t(
+                    "avail_intake_confirmed",
+                    lang,
+                    dates_block=_dates_block(handoff, lang),
+                    link=battles_url(),
+                )
+            )
         elif handoff.status == 410:
             await callback.message.answer(t("avail_intake_expired", lang))
 

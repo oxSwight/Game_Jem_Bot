@@ -3,3 +3,6 @@ aiosqlite==0.22.1
 pytest==9.1.1
 pytest-asyncio==1.4.0
 ruff==0.15.20
+# IANA zone data for zoneinfo on Windows dev machines; Linux (Docker) has the
+# system database and never imports this.
+tzdata==2025.2

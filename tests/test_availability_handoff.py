@@ -313,7 +313,10 @@ async def test_confirm_submit_shows_confirmation_on_accepted_handoff(
     cb = FakeCallback("confirm:submit", user_id=111)
     await reg_h.confirm_submit(cb, state, services)
 
-    assert cb.message.answers.count("Заявка принята. Жди приглашения.") == 1
+    confirmations = [a for a in cb.message.answers if "даты зафиксированы" in a]
+    assert len(confirmations) == 1
+    # The private confirmation must carry the /battles link.
+    assert "/battles" in confirmations[0]
 
 
 @pytest.mark.asyncio
@@ -367,8 +370,136 @@ async def test_confirm_submit_stays_silent_on_other_failures(
     cb = FakeCallback("confirm:submit", user_id=111)
     await reg_h.confirm_submit(cb, state, services)
 
-    assert "Заявка принята. Жди приглашения." not in cb.message.answers
+    assert not any("даты зафиксированы" in a for a in cb.message.answers)
     assert "Ссылка устарела. Выбери время заново." not in cb.message.answers
+
+
+# --- the fixed dates in the private confirmation -----------------------------
+
+
+def test_parse_sessions_reads_the_site_response():
+    body = json.dumps(
+        {
+            "ok": True,
+            "sessions": [
+                {"startsAt": "2027-01-15T12:00:00.000Z", "timezone": "Europe/Warsaw", "title": "Energy Ball"},
+                {"startsAt": "2027-01-16T18:00:00.000Z", "timezone": None, "title": "  "},
+            ],
+        }
+    ).encode()
+    sessions = availability._parse_sessions(body)
+    assert len(sessions) == 2
+    assert sessions[0].title == "Energy Ball"
+    assert sessions[0].timezone == "Europe/Warsaw"
+    # Blank titles and missing zones degrade to None, never to garbage.
+    assert sessions[1].title is None
+    assert sessions[1].timezone is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"", b"not json", b"[]", b'{"sessions": "nope"}', b'{"sessions": [{"startsAt": 5}]}'],
+)
+def test_parse_sessions_degrades_to_empty_on_odd_bodies(body):
+    assert availability._parse_sessions(body) == ()
+
+
+def test_format_session_lines_shows_date_and_title():
+    lines = availability.format_session_lines(
+        (
+            availability.SessionChoice(
+                starts_at="2027-01-15T12:00:00.000Z",
+                timezone="Europe/Warsaw",
+                title="Energy Ball",
+            ),
+        )
+    )
+    # Zone conversion needs tzdata (absent on some dev machines) - the date and
+    # the title must survive either way.
+    assert lines.startswith("• 15.01.2027 ")
+    assert lines.endswith("— Energy Ball")
+
+
+def test_format_session_lines_keeps_raw_value_for_unparseable_dates():
+    lines = availability.format_session_lines(
+        (availability.SessionChoice(starts_at="скоро"),)
+    )
+    assert lines == "• скоро"
+
+
+def test_battles_url_follows_the_configured_site(monkeypatch):
+    _configure(monkeypatch, url="https://example.org")
+    assert availability.battles_url() == "https://example.org/battles"
+
+    _configure(monkeypatch, url=None, secret=None)
+    assert availability.battles_url() == "https://3d-guild.com/battles"
+
+
+@pytest.mark.asyncio
+async def test_confirm_submit_lists_the_fixed_dates(services, session, monkeypatch):
+    from app.handlers import registration as reg_h
+    from tests.test_handlers_fsm import FakeCallback, _seed_confirm_state
+
+    async def fake_notify(token, player_code):
+        return availability.HandoffResult(
+            True,
+            202,
+            "accepted",
+            (
+                availability.SessionChoice(
+                    starts_at="2027-01-15T12:00:00.000Z",
+                    timezone="Europe/Warsaw",
+                    title="Energy Ball",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(reg_h, "notify_availability_intake", fake_notify)
+
+    state = _seeded_state(111)
+    await _seed_confirm_state(state, nickname="Alex", email="alex@x.com")
+    await state.update_data(availability_token="tok-abc")
+    cb = FakeCallback("confirm:submit", user_id=111)
+    await reg_h.confirm_submit(cb, state, services)
+
+    confirmation = next(a for a in cb.message.answers if "даты зафиксированы" in a)
+    assert "Выбранные даты:" in confirmation
+    assert "15.01.2027" in confirmation
+    assert "Energy Ball" in confirmation
+    assert "/battles" in confirmation
+
+
+@pytest.mark.asyncio
+async def test_registered_person_sees_dates_and_link_from_start(
+    monkeypatch, services, session
+):
+    read = await _register(services, session, 111)
+
+    async def fake_notify(token, player_code):
+        assert (token, player_code) == ("tok-abc", read.player_code)
+        return availability.HandoffResult(
+            True,
+            200,
+            "accepted",
+            (
+                availability.SessionChoice(
+                    starts_at="2027-01-15T12:00:00.000Z",
+                    timezone="Europe/Warsaw",
+                    title="Energy Ball",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(reg_h, "notify_availability_intake", fake_notify)
+
+    message, state = FakeMessage(111), _state(111)
+    await reg_h.cmd_start(
+        message, state, services, command=SimpleNamespace(args="tok-abc")
+    )
+
+    assert "даты зафиксированы" in message.answers[0]
+    assert "15.01.2027" in message.answers[0]
+    assert "/battles" in message.answers[0]
 
 
 @pytest.mark.asyncio
@@ -393,4 +524,4 @@ async def test_confirm_submit_without_token_never_calls_intake(services, session
     await reg_h.confirm_submit(cb, state, services)
 
     assert called is False
-    assert "Заявка принята. Жди приглашения." not in cb.message.answers
+    assert not any("даты зафиксированы" in a for a in cb.message.answers)
